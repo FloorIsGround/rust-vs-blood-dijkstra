@@ -1,0 +1,47 @@
+[
+  {
+    "id": 1,
+    "start": "Priory Road",
+    "finish": "Trafalgar Square",
+    "distance_mm": 7036472,
+    "settled": 9264,
+    "from_osm": 2374264,
+    "to_osm": 107774,
+    "rust_ms": 3.072899,
+    "rust_first_node_ms": 0.972785,
+    "rust_arrival_ms": 3.070925,
+    "blood_ms": 1.791138,
+    "blood_first_node_ms": 0.026771,
+    "blood_arrival_ms": 1.788803
+  },
+  {
+    "id": 2,
+    "start": "Studholme Street",
+    "finish": "St Paul\u2019s",
+    "distance_mm": 5876404,
+    "settled": 7428,
+    "from_osm": 102984134,
+    "to_osm": 25504143,
+    "rust_ms": 2.01366,
+    "rust_first_node_ms": 0.393416,
+    "rust_arrival_ms": 2.011355,
+    "blood_ms": 1.496399,
+    "blood_first_node_ms": 0.016141,
+    "blood_arrival_ms": 1.451303
+  },
+  {
+    "id": 3,
+    "start": "Richmond Road",
+    "finish": "Westminster Bridge",
+    "distance_mm": 8969757,
+    "settled": 16298,
+    "from_osm": 243065,
+    "to_osm": 107751,
+    "rust_ms": 3.95376,
+    "rust_first_node_ms": 0.266646,
+    "rust_arrival_ms": 3.947739,
+    "blood_ms": 2.865145,
+    "blood_first_node_ms": 0.009668,
+    "blood_arrival_ms": 2.849936
+  }
+]

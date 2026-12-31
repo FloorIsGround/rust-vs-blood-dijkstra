@@ -1,0 +1,5 @@
+Package {
+    name: "routing"
+    version: "0.1.0"
+    entry: "routing.main"
+}

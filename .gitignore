@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.osm.pbf
+london-routing/data/areas.ndjson
+london-routing/corners/review/
+london-routing/local-run-*/
+outputs/*.zip

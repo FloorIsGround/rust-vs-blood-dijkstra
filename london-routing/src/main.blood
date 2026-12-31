@@ -1,0 +1,121 @@
+namespace routing
+
+// Packed CSR arcs and a 1-based binary heap. Low word breaks ties by node ID.
+pub fn run() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(8388608)
+    while std.sys.Stdio.read_in(mut bytes)? > 0 {}
+    let len = bytes.len() / 8
+    let input = std.buf.filled(len, 0u64)
+    let i: u64 = 0
+    while i < len {
+        input[i] = std.bytes.load_u64_le(bytes.view_of(), i * 8)
+        i += 1
+    }
+    let n = input[0]
+    let m = input[1]
+    let queries = input[2]
+    let trace = input[3]
+    let first = n + 5
+    let pairs = first + m
+    assert len == pairs + queries
+    let cost = std.buf.filled(n, 0u64)
+    let prev = std.buf.filled(n, 0u64)
+    let heap = std.buf.filled(m+2, 0u64)
+    let records = std.buf.filled(queries * 4, 0u64)
+    let paths = std.buf.filled(queries * 384 + n, 0u64)
+    let events = std.buf.filled(n * 2, 0u64)
+    let used: u64 = 0
+    let q: u64 = 0
+    let begin = std.sys.Clock.now()
+    while q < queries {
+        let pair = input[pairs + q]
+        let src = pair >> 32
+        let dst = pair & 4294967295
+        i = 0
+        while i < n {
+            cost[i] = 4294967295
+            i += 1
+        }
+        cost[src] = 0
+        prev[src] = src
+        let size: u64 = 1
+        heap[1] = src
+        let settled: u64 = 0
+        while size > 0 {
+            let key = heap[1]
+            let tail = heap[size]
+            size -= 1
+            let j: u64 = 1
+            while j * 2 <= size {
+                let c = j * 2
+                if c < size && heap[c+1] < heap[c] { c += 1 }
+                if tail <= heap[c] { break }
+                heap[j] = heap[c]
+                j = c
+            }
+            heap[j] = tail
+            let u = key & 4294967295
+            let du = key >> 32
+            if cost[u] == du {
+                if trace == 1 {
+                    events[settled*2] = (prev[u] << 32) | u
+                    events[settled*2+1] = std.sys.Clock.now() - begin
+                }
+                settled += 1
+                if u == dst { break }
+                let e = input[4+u]
+                let end = input[5+u]
+                while e < end {
+                    let edge = input[first+e]
+                    let v = edge & 4294967295
+                    let dv = du + (edge >> 32)
+                    if dv < cost[v] {
+                        cost[v] = dv
+                        prev[v] = u
+                        let val = (dv << 32) | v
+                        size += 1
+                        let k = size
+                        while k > 1 && heap[k/2] > val {
+                            heap[k] = heap[k/2]
+                            k = k / 2
+                        }
+                        heap[k] = val
+                    }
+                    e += 1
+                }
+            }
+        }
+        assert cost[dst] != 4294967295
+        let node = dst
+        while node != src {
+            paths[used] = node
+            used += 1
+            node = prev[node]
+        }
+        paths[used] = src
+        used += 1
+        records[q*4] = cost[dst]
+        records[q*4+1] = used
+        records[q*4+2] = settled
+        records[q*4+3] = std.sys.Clock.now() - begin
+        q += 1
+    }
+    let out = std.bytes.Bytes.with_capacity((queries*4 + used + n*2) * 8)
+    i = 0
+    while i < queries*4 { out.push_u64_le(records[i]); i += 1 }
+    i = 0
+    while i < used { out.push_u64_le(paths[i]); i += 1 }
+    if trace == 1 {
+        i = 0
+        while i < records[2]*2 { out.push_u64_le(events[i]); i += 1 }
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    try {
+        run()?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}

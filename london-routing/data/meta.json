@@ -1,0 +1,16 @@
+{
+  "source": "https://download.geofabrik.de/europe/united-kingdom/england/greater-london/greater-london-261230.osm.pbf",
+  "timestamp": "2026-12-30T21:21:26Z",
+  "bounds": [
+    -0.2,
+    51.471,
+    -0.05,
+    51.551
+  ],
+  "pbf_sha256": "db451eb3ab4b97d467d74218e9201402d6e919dfd49d42bcc2feb984299b510d",
+  "n": 26744,
+  "m": 52217,
+  "seed": 314159,
+  "input_sha256": "acf2d08dfa75d7ecfd2313b99a94f7210a74293b71f7117d48ffb32e786486ff",
+  "original": 27300
+}

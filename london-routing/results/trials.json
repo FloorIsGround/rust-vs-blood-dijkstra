@@ -1,0 +1,212 @@
+{
+  "affinity_cpu": 3,
+  "model": "AMD Ryzen 5 5625U with Radeon Graphics",
+  "os": "6.6.87.2-microsoft-standard-WSL2",
+  "input_sha256": "acf2d08dfa75d7ecfd2313b99a94f7210a74293b71f7117d48ffb32e786486ff",
+  "binary_sha256": {
+    "rust": "ff77f20b68b16662ca70b24b85f9a61c95c895e4606a3f441f1fa3e7933b1397",
+    "blood": "605a285d5ded133faada855086e51aa4e6c582892c34deaf741682fa0a79e375"
+  },
+  "trials": [
+    {
+      "round": 1,
+      "language": "rust",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 29585495040,
+      "settled": 133745539,
+      "wall_s": 29.74553707700001,
+      "cpu_s": 29.7,
+      "peak_rss_kib": 31360
+    },
+    {
+      "round": 1,
+      "language": "blood",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 27632866370,
+      "settled": 133745539,
+      "wall_s": 27.80453012000001,
+      "cpu_s": 27.76,
+      "peak_rss_kib": 33024
+    },
+    {
+      "round": 2,
+      "language": "blood",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 19652140981,
+      "settled": 133745539,
+      "wall_s": 19.764009243000004,
+      "cpu_s": 19.66,
+      "peak_rss_kib": 33024
+    },
+    {
+      "round": 2,
+      "language": "rust",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 24105126310,
+      "settled": 133745539,
+      "wall_s": 24.23301409999999,
+      "cpu_s": 24.19,
+      "peak_rss_kib": 31360
+    },
+    {
+      "round": 3,
+      "language": "rust",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 23087428115,
+      "settled": 133745539,
+      "wall_s": 23.334766932000008,
+      "cpu_s": 23.29,
+      "peak_rss_kib": 31488
+    },
+    {
+      "round": 3,
+      "language": "blood",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 26015625549,
+      "settled": 133745539,
+      "wall_s": 26.215214709999998,
+      "cpu_s": 26.15,
+      "peak_rss_kib": 33024
+    },
+    {
+      "round": 4,
+      "language": "blood",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 22200442328,
+      "settled": 133745539,
+      "wall_s": 22.347370491999982,
+      "cpu_s": 22.29,
+      "peak_rss_kib": 33024
+    },
+    {
+      "round": 4,
+      "language": "rust",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 16415579655,
+      "settled": 133745539,
+      "wall_s": 16.522171420999996,
+      "cpu_s": 16.46,
+      "peak_rss_kib": 31360
+    },
+    {
+      "round": 5,
+      "language": "rust",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 13321345628,
+      "settled": 133745539,
+      "wall_s": 13.380772881000041,
+      "cpu_s": 13.34,
+      "peak_rss_kib": 31360
+    },
+    {
+      "round": 5,
+      "language": "blood",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 13067144098,
+      "settled": 133745539,
+      "wall_s": 13.141420603999961,
+      "cpu_s": 13.11,
+      "peak_rss_kib": 33024
+    },
+    {
+      "round": 6,
+      "language": "blood",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 22552670198,
+      "settled": 133745539,
+      "wall_s": 22.712564334999968,
+      "cpu_s": 22.68,
+      "peak_rss_kib": 33024
+    },
+    {
+      "round": 6,
+      "language": "rust",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 18874901086,
+      "settled": 133745539,
+      "wall_s": 19.004488512999956,
+      "cpu_s": 18.95,
+      "peak_rss_kib": 31488
+    },
+    {
+      "round": 7,
+      "language": "rust",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 22658968571,
+      "settled": 133745539,
+      "wall_s": 22.766783040999997,
+      "cpu_s": 22.71,
+      "peak_rss_kib": 31488
+    },
+    {
+      "round": 7,
+      "language": "blood",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 11510965052,
+      "settled": 133745539,
+      "wall_s": 11.581562732000009,
+      "cpu_s": 11.54,
+      "peak_rss_kib": 33024
+    },
+    {
+      "round": 8,
+      "language": "blood",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 16705268140,
+      "settled": 133745539,
+      "wall_s": 17.055475973,
+      "cpu_s": 17.020000000000003,
+      "peak_rss_kib": 33024
+    },
+    {
+      "round": 8,
+      "language": "rust",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 26217230614,
+      "settled": 133745539,
+      "wall_s": 26.36230960900002,
+      "cpu_s": 26.27,
+      "peak_rss_kib": 31488
+    },
+    {
+      "round": 9,
+      "language": "rust",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 20461135375,
+      "settled": 133745539,
+      "wall_s": 20.622563689000003,
+      "cpu_s": 20.57,
+      "peak_rss_kib": 31488
+    },
+    {
+      "round": 9,
+      "language": "blood",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 20367481317,
+      "settled": 133745539,
+      "wall_s": 20.502897629000017,
+      "cpu_s": 20.430000000000003,
+      "peak_rss_kib": 33024
+    },
+    {
+      "round": 10,
+      "language": "blood",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 14680065191,
+      "settled": 133745539,
+      "wall_s": 14.756981122000013,
+      "cpu_s": 14.72,
+      "peak_rss_kib": 33024
+    },
+    {
+      "round": 10,
+      "language": "rust",
+      "route_digest": "cf3dd8af76bad9eafecf6693b7f9e5d20543b26773a3a12a96205a963fe26900",
+      "elapsed_ns": 14655631274,
+      "settled": 133745539,
+      "wall_s": 14.741486834,
+      "cpu_s": 14.7,
+      "peak_rss_kib": 31360
+    }
+  ]
+}
