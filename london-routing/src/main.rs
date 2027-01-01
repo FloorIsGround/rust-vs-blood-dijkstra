@@ -1,6 +1,60 @@
 use std::io::{self, Read, Write};
 use std::time::Instant;
 
+#[cfg(target_arch = "x86_64")]
+struct Clock {
+    start_tsc: u64,
+    mult: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Clock {
+    #[inline(always)]
+    fn read_tsc() -> u64 {
+        // SAFETY: rdtsc is part of baseline x86-64.
+        unsafe { std::arch::x86_64::_rdtsc() }
+    }
+
+    fn calibrate() -> u64 {
+        let t0 = Instant::now();
+        let c0 = Self::read_tsc();
+        let mut dt_ns = 0u64;
+        while dt_ns < 10_000_000 {
+            std::hint::spin_loop();
+            dt_ns = t0.elapsed().as_nanos() as u64;
+        }
+        let c1 = Self::read_tsc();
+        let dt_ticks = c1.saturating_sub(c0).max(1);
+        (((dt_ns as u128) << 32) / (dt_ticks as u128)) as u64
+    }
+
+    fn start(mult: u64) -> Self {
+        Self {
+            start_tsc: Self::read_tsc(),
+            mult,
+        }
+    }
+
+    #[inline(always)]
+    fn elapsed_ns(&self) -> u64 {
+        let ticks = Self::read_tsc().saturating_sub(self.start_tsc);
+        (((ticks as u128) * (self.mult as u128)) >> 32) as u64
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+struct Clock {
+    begin: Instant,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+impl Clock {
+    fn calibrate() -> u64 { 0 }
+    fn start(_mult: u64) -> Self { Self { begin: Instant::now() } }
+    #[inline(always)]
+    fn elapsed_ns(&self) -> u64 { self.begin.elapsed().as_nanos() as u64 }
+}
+
 #[derive(Clone, Copy)]
 struct NodeState {
     cost: u32,
@@ -49,10 +103,11 @@ fn main() {
     let mut records = vec![u64::MAX; queries * 4];
     let mut paths = vec![u32::MAX; queries * 384 + n];
     let mut events = vec![[u64::MAX; 2]; if trace == 1 { n } else { 0 }];
+    let tsc_mult = Clock::calibrate();
     let mut used = 0usize;
     let mut q = 0usize;
     let mut prev_size = 0usize;
-    let begin = Instant::now();
+    let clock = Clock::start(tsc_mult);
     while q < queries {
         let (src, dst) = query_pairs[q];
         if q > 0 {
@@ -98,7 +153,7 @@ fn main() {
                 if trace == 1 {
                     events[settled] = [
                         ((su.prev as u64) << 32) | (u as u64),
-                        begin.elapsed().as_nanos() as u64,
+                        clock.elapsed_ns(),
                     ];
                 }
                 settled += 1;
@@ -141,7 +196,7 @@ fn main() {
         records[q * 4] = dst_cost as u64;
         records[q * 4 + 1] = used as u64;
         records[q * 4 + 2] = settled as u64;
-        records[q * 4 + 3] = begin.elapsed().as_nanos() as u64;
+        records[q * 4 + 3] = clock.elapsed_ns();
         q += 1;
     }
     let mut out = Vec::with_capacity((queries * 4 + used + if trace == 1 { n * 2 } else { 0 }) * 8);
