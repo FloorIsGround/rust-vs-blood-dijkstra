@@ -11,12 +11,12 @@ fn main() {
     let first=n+5;
     let pairs=first+m;
     assert_eq!(input.len(),pairs+queries);
-    let mut cost=vec![0usize;n];
-    let mut prev=vec![0usize;n];
-    let mut heap=vec![0usize;m+2];
-    let mut records=vec![0usize;queries*4];
-    let mut paths=vec![0usize;queries*384+n];
-    let mut events=vec![0usize;n*2];
+    let mut cost=vec![4294967295usize;n];
+    let mut prev=vec![usize::MAX;n];
+    let mut heap=vec![usize::MAX;m+2];
+    let mut records=vec![usize::MAX;queries*4];
+    let mut paths=vec![usize::MAX;queries*384+n];
+    let mut events=vec![usize::MAX;if trace==1 { n*2 } else { 0 }];
     let mut used=0;
     let mut q=0;
     let begin=Instant::now();
@@ -24,8 +24,10 @@ fn main() {
         let pair=input[pairs+q];
         let src=pair>>32;
         let dst=pair&4294967295;
-        let mut i=0;
-        while i<n { cost[i]=4294967295; i+=1; }
+        if q>0 {
+            let mut i=0;
+            while i<n { cost[i]=4294967295; i+=1; }
+        }
         cost[src]=0;
         prev[src]=src;
         let mut size=1;
