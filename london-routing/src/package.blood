@@ -2,4 +2,11 @@ Package {
     name: "routing"
     version: "0.1.0"
     entry: "routing.main"
+    ffi: Ffi {
+        symbols: ["blood_rdtsc_ordered", "blood_record_event_nt", "blood_sfence"]
+        common: Link {
+            c_sources: ["tsc.c"]
+            c_flags: ["-O3"]
+        }
+    }
 }
