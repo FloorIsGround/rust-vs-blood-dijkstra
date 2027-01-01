@@ -1,120 +1,157 @@
 use std::io::{self, Read, Write};
 use std::time::Instant;
 
-// 64 bit target. Packed CSR arcs and 0-based 4-ary min-heap with bottom-up sift-down, ordered by (cost, node).
+#[derive(Clone, Copy)]
+struct NodeState {
+    cost: u32,
+    prev: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Edge {
+    to: u32,
+    weight: u32,
+}
+
+// 64 bit target. Compact CSR arcs, packed (cost, prev) state, and 0-based 4-ary min-heap.
 fn main() {
     let mut bytes = Vec::with_capacity(8388608);
     io::stdin().read_to_end(&mut bytes).unwrap();
-    let input: Vec<usize> = bytes.chunks_exact(8)
-        .map(|b|usize::from_le_bytes(b.try_into().unwrap())).collect();
-    let (n,m,queries,trace)=(input[0], input[1], input[2], input[3]);
-    let first=n+5;
-    let pairs=first+m;
-    assert_eq!(input.len(),pairs+queries);
-    let mut cost=vec![4294967295usize;n];
-    let mut prev=vec![usize::MAX;n];
-    let mut heap=vec![usize::MAX;m+8];
-    let mut records=vec![usize::MAX;queries*4];
-    let mut paths=vec![usize::MAX;queries*384+n];
-    let mut events=vec![usize::MAX;if trace==1 { n*2 } else { 0 }];
-    let mut used=0;
-    let mut q=0;
-    let mut prev_size=0usize;
-    let begin=Instant::now();
+    let input: Vec<u64> = bytes.chunks_exact(8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+    drop(bytes);
+    let (n, m, queries, trace) = (
+        input[0] as usize,
+        input[1] as usize,
+        input[2] as usize,
+        input[3] as usize,
+    );
+    let first = n + 5;
+    let pairs = first + m;
+    assert_eq!(input.len(), pairs + queries);
+
+    let ptr: Vec<u32> = input[4..4 + n + 1].iter().map(|&x| x as u32).collect();
+    let edges: Vec<Edge> = input[first..first + m]
+        .iter()
+        .map(|&e| Edge {
+            to: (e & 0xffff_ffff) as u32,
+            weight: (e >> 32) as u32,
+        })
+        .collect();
+    let query_pairs: Vec<(u32, u32)> = input[pairs..pairs + queries]
+        .iter()
+        .map(|&p| ((p >> 32) as u32, (p & 0xffff_ffff) as u32))
+        .collect();
+    drop(input);
+
+    let mut state = vec![NodeState { cost: u32::MAX, prev: u32::MAX }; n];
+    let mut heap = vec![u64::MAX; m + 8];
+    let mut records = vec![u64::MAX; queries * 4];
+    let mut paths = vec![u32::MAX; queries * 384 + n];
+    let mut events = vec![[u64::MAX; 2]; if trace == 1 { n } else { 0 }];
+    let mut used = 0usize;
+    let mut q = 0usize;
+    let mut prev_size = 0usize;
+    let begin = Instant::now();
     while q < queries {
-        let pair=input[pairs+q];
-        let src=pair>>32;
-        let dst=pair&4294967295;
-        if q>0 {
-            let mut i=0;
-            while i<n { cost[i]=4294967295; i+=1; }
-            heap[..prev_size].fill(usize::MAX);
+        let (src, dst) = query_pairs[q];
+        if q > 0 {
+            for s in &mut state {
+                s.cost = u32::MAX;
+            }
+            heap[..prev_size].fill(u64::MAX);
         }
-        cost[src]=0;
-        prev[src]=src;
-        let mut size=1usize;
-        heap[0]=src;
-        let mut settled=0;
-        while size>0 {
-            let key=heap[0];
-            size-=1;
-            let tail=heap[size];
-            heap[size]=usize::MAX;
-            if size>0 {
-                let mut j=0usize;
+        state[src as usize] = NodeState { cost: 0, prev: src };
+        let mut size = 1usize;
+        heap[0] = src as u64;
+        let mut settled = 0usize;
+        while size > 0 {
+            let key = heap[0];
+            size -= 1;
+            let tail = heap[size];
+            heap[size] = u64::MAX;
+            if size > 0 {
+                let mut j = 0usize;
                 loop {
-                    let c=(j<<2)+1;
-                    if c>=size { break; }
-                    let ch=&heap[c..c+4];
+                    let c = (j << 2) + 1;
+                    if c >= size { break; }
+                    let ch = &heap[c..c + 4];
                     let (m01, i01) = if ch[1] < ch[0] { (ch[1], c + 1) } else { (ch[0], c) };
                     let (m23, i23) = if ch[3] < ch[2] { (ch[3], c + 3) } else { (ch[2], c + 2) };
                     let (best_v, best_i) = if m23 < m01 { (m23, i23) } else { (m01, i01) };
-                    heap[j]=best_v;
-                    j=best_i;
+                    heap[j] = best_v;
+                    j = best_i;
                 }
-                while j>0 {
-                    let p=(j-1)>>2;
-                    let pv=heap[p];
-                    if pv<=tail { break; }
-                    heap[j]=pv;
-                    j=p;
+                while j > 0 {
+                    let p = (j - 1) >> 2;
+                    let pv = heap[p];
+                    if pv <= tail { break; }
+                    heap[j] = pv;
+                    j = p;
                 }
-                heap[j]=tail;
+                heap[j] = tail;
             }
-            let u=key&4294967295;
-            let du=key>>32;
-            if cost[u]==du {
-                if trace==1 {
-                    events[settled*2]=(prev[u]<<32)|u;
-                    events[settled*2+1]=begin.elapsed().as_nanos() as usize;
+            let u = (key & 0xffff_ffff) as u32;
+            let du = (key >> 32) as u32;
+            let su = state[u as usize];
+            if su.cost == du {
+                if trace == 1 {
+                    events[settled] = [
+                        ((su.prev as u64) << 32) | (u as u64),
+                        begin.elapsed().as_nanos() as u64,
+                    ];
                 }
-                settled+=1;
-                if u==dst {break;}
-                let mut e=input[4+u];
-                let end=input[5+u];
-                while e<end {
-                    let edge=input[first+e];
-                    let v=edge&4294967295;
-                    let dv=du+(edge>>32);
-                    if dv<cost[v] {
-                        cost[v]=dv;
-                        prev[v]=u;
-                        let val=(dv<<32)|v;
-                        let mut k=size;
-                        size+=1;
-                        while k>0 {
-                            let p=(k-1)>>2;
-                            let pv=heap[p];
-                            if pv<=val { break; }
-                            heap[k]=pv;
-                            k=p;
+                settled += 1;
+                if u == dst { break; }
+                let start = ptr[u as usize] as usize;
+                let end = ptr[u as usize + 1] as usize;
+                for &edge in &edges[start..end] {
+                    let v = edge.to;
+                    let dv = du + edge.weight;
+                    let sv = &mut state[v as usize];
+                    if dv < sv.cost {
+                        sv.cost = dv;
+                        sv.prev = u;
+                        let val = ((dv as u64) << 32) | (v as u64);
+                        let mut k = size;
+                        size += 1;
+                        while k > 0 {
+                            let p = (k - 1) >> 2;
+                            let pv = heap[p];
+                            if pv <= val { break; }
+                            heap[k] = pv;
+                            k = p;
                         }
-                        heap[k]=val;
+                        heap[k] = val;
                     }
-                    e+=1;
                 }
             }
         }
-        prev_size=size;
-        assert_ne!(cost[dst],4294967295);
-        let mut node=dst;
-        while node!=src {
-            paths[used]=node;
-            used+=1;
-            node=prev[node];
+        prev_size = size;
+        let dst_cost = state[dst as usize].cost;
+        assert_ne!(dst_cost, u32::MAX);
+        let mut node = dst;
+        while node != src {
+            paths[used] = node;
+            used += 1;
+            node = state[node as usize].prev;
         }
-        paths[used]=src;
-        used+=1;
-        records[q*4]=cost[dst];
-        records[q*4+1]=used;
-        records[q*4+2]=settled;
-        records[q*4+3]=begin.elapsed().as_nanos() as usize;
-        q+=1;
+        paths[used] = src;
+        used += 1;
+        records[q * 4] = dst_cost as u64;
+        records[q * 4 + 1] = used as u64;
+        records[q * 4 + 2] = settled as u64;
+        records[q * 4 + 3] = begin.elapsed().as_nanos() as u64;
+        q += 1;
     }
-    let mut out=Vec::with_capacity((queries*4+used+n*2)*8);
-    for v in records.iter().chain(&paths[..used]) {out.extend_from_slice(&v.to_le_bytes());}
-    if trace==1 {
-        for v in &events[..records[2]*2] {out.extend_from_slice(&v.to_le_bytes());}
+    let mut out = Vec::with_capacity((queries * 4 + used + if trace == 1 { n * 2 } else { 0 }) * 8);
+    for &v in &records { out.extend_from_slice(&v.to_le_bytes()); }
+    for &v in &paths[..used] { out.extend_from_slice(&(v as u64).to_le_bytes()); }
+    if trace == 1 {
+        for &[a, b] in &events[..records[2] as usize] {
+            out.extend_from_slice(&a.to_le_bytes());
+            out.extend_from_slice(&b.to_le_bytes());
+        }
     }
     io::stdout().write_all(&out).unwrap();
 }
