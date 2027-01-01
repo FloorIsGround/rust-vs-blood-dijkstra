@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 use std::time::Instant;
 
-// 64 bit target. Packed CSR arcs and 1-based binary min-heap, ordered by (cost, node).
+// 64 bit target. Packed CSR arcs and 0-based 4-ary min-heap with bottom-up sift-down, ordered by (cost, node).
 fn main() {
     let mut bytes = Vec::with_capacity(8388608);
     io::stdin().read_to_end(&mut bytes).unwrap();
@@ -13,12 +13,13 @@ fn main() {
     assert_eq!(input.len(),pairs+queries);
     let mut cost=vec![4294967295usize;n];
     let mut prev=vec![usize::MAX;n];
-    let mut heap=vec![usize::MAX;m+2];
+    let mut heap=vec![usize::MAX;m+8];
     let mut records=vec![usize::MAX;queries*4];
     let mut paths=vec![usize::MAX;queries*384+n];
     let mut events=vec![usize::MAX;if trace==1 { n*2 } else { 0 }];
     let mut used=0;
     let mut q=0;
+    let mut prev_size=0usize;
     let begin=Instant::now();
     while q < queries {
         let pair=input[pairs+q];
@@ -27,25 +28,39 @@ fn main() {
         if q>0 {
             let mut i=0;
             while i<n { cost[i]=4294967295; i+=1; }
+            heap[..prev_size].fill(usize::MAX);
         }
         cost[src]=0;
         prev[src]=src;
-        let mut size=1;
-        heap[1]=src;
+        let mut size=1usize;
+        heap[0]=src;
         let mut settled=0;
         while size>0 {
-            let key=heap[1];
-            let tail=heap[size];
+            let key=heap[0];
             size-=1;
-            let mut j=1;
-            while j*2<=size {
-                let mut c=j*2;
-                if c<size && heap[c+1]<heap[c] {c+=1;}
-                if tail<=heap[c] { break; }
-                heap[j]=heap[c];
-                j=c;
+            let tail=heap[size];
+            heap[size]=usize::MAX;
+            if size>0 {
+                let mut j=0usize;
+                loop {
+                    let c=(j<<2)+1;
+                    if c>=size { break; }
+                    let ch=&heap[c..c+4];
+                    let (m01, i01) = if ch[1] < ch[0] { (ch[1], c + 1) } else { (ch[0], c) };
+                    let (m23, i23) = if ch[3] < ch[2] { (ch[3], c + 3) } else { (ch[2], c + 2) };
+                    let (best_v, best_i) = if m23 < m01 { (m23, i23) } else { (m01, i01) };
+                    heap[j]=best_v;
+                    j=best_i;
+                }
+                while j>0 {
+                    let p=(j-1)>>2;
+                    let pv=heap[p];
+                    if pv<=tail { break; }
+                    heap[j]=pv;
+                    j=p;
+                }
+                heap[j]=tail;
             }
-            heap[j]=tail;
             let u=key&4294967295;
             let du=key>>32;
             if cost[u]==du {
@@ -65,11 +80,14 @@ fn main() {
                         cost[v]=dv;
                         prev[v]=u;
                         let val=(dv<<32)|v;
-                        size+=1;
                         let mut k=size;
-                        while k>1 && heap[k/2]>val {
-                            heap[k]=heap[k/2];
-                            k/=2;
+                        size+=1;
+                        while k>0 {
+                            let p=(k-1)>>2;
+                            let pv=heap[p];
+                            if pv<=val { break; }
+                            heap[k]=pv;
+                            k=p;
                         }
                         heap[k]=val;
                     }
@@ -77,6 +95,7 @@ fn main() {
                 }
             }
         }
+        prev_size=size;
         assert_ne!(cost[dst],4294967295);
         let mut node=dst;
         while node!=src {
