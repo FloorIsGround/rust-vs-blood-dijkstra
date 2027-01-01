@@ -11,7 +11,7 @@ cp data/{input.bin,map.json} "$dest/data/"
 rustc --version
 blood --version
 rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld -C opt-level=3 src/main.rs -o "$dest/native/rust"
-(cd "$dest/project" && blood build --release --opt 3 -o "$dest/native/blood")
+(cd "$dest/project" && BLOOD_CPU=native blood build --release --opt 3 --lto full -o "$dest/native/blood")
 cd "$dest"
 export ROUTE_BIN="$dest/native"
 python3 - <<'PY'
