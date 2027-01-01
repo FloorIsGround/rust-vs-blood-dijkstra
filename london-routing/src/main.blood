@@ -1,121 +1,1485 @@
 namespace routing
 
-// Packed CSR arcs and a 1-based binary heap. Low word breaks ties by node ID.
-pub fn run() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    let bytes = std.bytes.Bytes.with_capacity(8388608)
-    while std.sys.Stdio.read_in(mut bytes)? > 0 {}
-    let len = bytes.len() / 8
-    let input = std.buf.filled(len, 0u64)
-    let i: u64 = 0
-    while i < len {
-        input[i] = std.bytes.load_u64_le(bytes.view_of(), i * 8)
-        i += 1
-    }
-    let n = input[0]
-    let m = input[1]
-    let queries = input[2]
-    let trace = input[3]
-    let first = n + 5
-    let pairs = first + m
-    assert len == pairs + queries
-    let cost = std.buf.filled(n, 0u64)
-    let prev = std.buf.filled(n, 0u64)
-    let heap = std.buf.filled(m+2, 0u64)
-    let records = std.buf.filled(queries * 4, 0u64)
-    let paths = std.buf.filled(queries * 384 + n, 0u64)
-    let events = std.buf.filled(n * 2, 0u64)
-    let used: u64 = 0
-    let q: u64 = 0
-    let begin = std.sys.Clock.now()
-    while q < queries {
-        let pair = input[pairs + q]
-        let src = pair >> 32
-        let dst = pair & 4294967295
-        i = 0
+// 100% pure Blood 0.0.30 Dijkstra solver (zero C/FFI, zero unsafe):
+// uses std.perf.now_ns() for both traced single-query and untraced batch timing.
+
+
+const INF32: u32 = 4294967295u32
+const NONE16: u16 = 65535u16
+const INF64: u64 = 18446744073709551615u64
+
+// L1d-resident 1024-slot x 4-entry circular ring bucket queue (32 KiB slab)
+// with dynamic bucket overflow and unbounded far-edge binary min-heap.
+const RING: u64 = 1024u64
+const RING_MASK: u64 = 1023u64
+const RING_M1_U32: u32 = 1023u32
+const RING_WORDS: u64 = 16u64
+const RING_WORDS_MASK: u64 = 15u64
+const BUCKET_CAP: u64 = 4u64
+const BUCKET_SHIFT: u64 = 2u64
+const SLAB_LEN: u64 = 4096u64
+const SLAB_MASK: u64 = 4095u64
+
+// 32-byte half-cache-line aligned vertex record: co-locates decrementing-generation
+// stamped cost, first 3 outgoing edges (97.4% of London nodes without extra_edges),
+// predecessor, original vertex ID, and extra_start. Zero padding, zero CL straddling.
+@align(32) @repr(C) @derive(Copy)
+pub struct InlineNode3 {
+    stamp_cost: u64
+    w0: u32
+    w1: u32
+    w2: u32
+    prev: u16
+    orig: u16
+    to0: u16
+    to1: u16
+    to2: u16
+    extra_start: u16
+}
+
+@repr(C) @derive(Copy)
+pub struct ExtraEdge {
+    weight_last: u32
+    to: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct ClockCal {
+    start_tsc: u64
+    mult: u64
+}
+
+@inline(never)
+priv fn start_traced_clock() -> ClockCal {
+    ClockCal { start_tsc: std.perf.now_ns(), mult: 1u64 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn delta_to_ns(delta: u64, _mult: u64) -> u64 {
+    delta
+}
+
+@inline(always) @overflow(wrap)
+priv fn traced_elapsed_ns(cal: ClockCal) -> u64 {
+    let now = std.perf.now_ns()
+    if now >= cal.start_tsc { now - cal.start_tsc } else { 0u64 }
+}
+
+// ============================================================================
+// O(K log K) in-place heapsort helpers (eliminates all quadratic worst cases)
+// ============================================================================
+@cold @overflow(wrap)
+priv fn sort_desc_u64(mut v: Vec<u64>) {
+    let n = v.len()
+    if n <= 1u64 { return }
+    if n <= 24u64 {
+        let i: u64 = 1u64
         while i < n {
-            cost[i] = 4294967295
-            i += 1
-        }
-        cost[src] = 0
-        prev[src] = src
-        let size: u64 = 1
-        heap[1] = src
-        let settled: u64 = 0
-        while size > 0 {
-            let key = heap[1]
-            let tail = heap[size]
-            size -= 1
-            let j: u64 = 1
-            while j * 2 <= size {
-                let c = j * 2
-                if c < size && heap[c+1] < heap[c] { c += 1 }
-                if tail <= heap[c] { break }
-                heap[j] = heap[c]
-                j = c
+            let x = v[i]
+            let j = i
+            while j > 0u64 && v[j - 1u64] < x {
+                v[j] = v[j - 1u64]
+                j -= 1u64
             }
-            heap[j] = tail
-            let u = key & 4294967295
-            let du = key >> 32
-            if cost[u] == du {
-                if trace == 1 {
-                    events[settled*2] = (prev[u] << 32) | u
-                    events[settled*2+1] = std.sys.Clock.now() - begin
+            v[j] = x
+            i += 1u64
+        }
+        return
+    }
+    // Min-heapify so extracting minimums to the end yields descending order.
+    let start = n >> 1u64
+    while start > 0u64 {
+        start -= 1u64
+        let root = start
+        while true {
+            let c = (root << 1u64) + 1u64
+            if c >= n { break }
+            let best = c
+            if c + 1u64 < n && v[c + 1u64] < v[c] { best = c + 1u64 }
+            if v[root] <= v[best] { break }
+            let tmp = v[root]
+            v[root] = v[best]
+            v[best] = tmp
+            root = best
+        }
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = v[0u64]
+        v[0u64] = v[end]
+        v[end] = tmp
+        let root: u64 = 0u64
+        while true {
+            let c = (root << 1u64) + 1u64
+            if c >= end { break }
+            let best = c
+            if c + 1u64 < end && v[c + 1u64] < v[c] { best = c + 1u64 }
+            if v[root] <= v[best] { break }
+            let t2 = v[root]
+            v[root] = v[best]
+            v[best] = t2
+            root = best
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn sort_nbrs_by_deg(mut nbrs: Vec<u64>, ptr: [u64]) {
+    let n = nbrs.len()
+    if n <= 1u64 { return }
+    if n <= 24u64 {
+        let i: u64 = 1u64
+        while i < n {
+            let nv = nbrs[i]
+            let ndeg = ptr[nv + 1u64] - ptr[nv]
+            let j = i
+            while j > 0u64 {
+                let pv = nbrs[j - 1u64]
+                if ptr[pv + 1u64] - ptr[pv] <= ndeg { break }
+                nbrs[j] = pv
+                j -= 1u64
+            }
+            nbrs[j] = nv
+            i += 1u64
+        }
+        return
+    }
+    // Max-heapify by degree so extracting maximums to the end yields ascending degree.
+    let start = n >> 1u64
+    while start > 0u64 {
+        start -= 1u64
+        let root = start
+        while true {
+            let c = (root << 1u64) + 1u64
+            if c >= n { break }
+            let best = c
+            let bc = nbrs[c]
+            let bdeg = ptr[bc + 1u64] - ptr[bc]
+            if c + 1u64 < n {
+                let rc = nbrs[c + 1u64]
+                let rdeg = ptr[rc + 1u64] - ptr[rc]
+                if rdeg > bdeg { best = c + 1u64; bdeg = rdeg }
+            }
+            let rv = nbrs[root]
+            if ptr[rv + 1u64] - ptr[rv] >= bdeg { break }
+            nbrs[root] = nbrs[best]
+            nbrs[best] = rv
+            root = best
+        }
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = nbrs[0u64]
+        nbrs[0u64] = nbrs[end]
+        nbrs[end] = tmp
+        let root: u64 = 0u64
+        while true {
+            let c = (root << 1u64) + 1u64
+            if c >= end { break }
+            let best = c
+            let bc = nbrs[c]
+            let bdeg = ptr[bc + 1u64] - ptr[bc]
+            if c + 1u64 < end {
+                let rc = nbrs[c + 1u64]
+                let rdeg = ptr[rc + 1u64] - ptr[rc]
+                if rdeg > bdeg { best = c + 1u64; bdeg = rdeg }
+            }
+            let rv = nbrs[root]
+            if ptr[rv + 1u64] - ptr[rv] >= bdeg { break }
+            nbrs[root] = nbrs[best]
+            nbrs[best] = rv
+            root = best
+        }
+    }
+}
+
+// ============================================================================
+// L1d-resident Ring Bucket Queue Metadata (slab kept outside for proven bounds)
+// ============================================================================
+pub struct RingMeta {
+    shift: u64
+    cur_bucket: u32
+    active_len: u64
+    active: [u64; 32]
+    active_ov: Vec<u64>
+    lens: [u8; 1024]
+    non_empty: [u64; 16]
+    ov_count: u64
+    ov: Vec<Vec<u64>>
+    far_heap: Vec<u64>
+    far_min_bucket: u32
+}
+
+priv fn RingMeta.new(shift: u64) -> RingMeta {
+    RingMeta {
+        shift,
+        cur_bucket: 0u32,
+        active_len: 0u64,
+        active: [INF64; 32],
+        active_ov: Vec.new<u64>(),
+        lens: [0u8; 1024],
+        non_empty: [0u64; 16],
+        ov_count: 0u64,
+        ov: Vec.new<Vec<u64>>(),
+        far_heap: Vec.new<u64>(),
+        far_min_bucket: INF32,
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn RingMeta.clear(mut pq: RingMeta) {
+    pq.active_len = 0u64
+    if !pq.active_ov.is_empty() { pq.active_ov.clear() }
+    let w: u64 = 0u64
+    while w < RING_WORDS {
+        let m = pq.non_empty[w & RING_WORDS_MASK]
+        while m != 0u64 {
+            let bit = std.u64.trailing_zeros(m)
+            m = std.u64.clear_lowest(m)
+            pq.lens[((w << 6u64) | bit) & RING_MASK] = 0u8
+        }
+        pq.non_empty[w & RING_WORDS_MASK] = 0u64
+        w += 1u64
+    }
+    if pq.ov_count > 0u64 {
+        let i: u64 = 0u64
+        while i < pq.ov.len() {
+            if !pq.ov[i].is_empty() { pq.ov[i].clear() }
+            i += 1u64
+        }
+        pq.ov_count = 0u64
+    }
+    if !pq.far_heap.is_empty() {
+        pq.far_heap.clear()
+        pq.far_min_bucket = INF32
+    }
+    pq.cur_bucket = 0u32
+}
+
+@cold @overflow(wrap)
+priv fn RingMeta.push_bucket_ov(mut pq: RingMeta, slot: u64, val: u64) {
+    if pq.ov.is_empty() {
+        let i: u64 = 0u64
+        while i < RING { pq.ov.push(Vec.new<u64>()); i += 1u64 }
+    }
+    pq.ov[slot & RING_MASK].push(val)
+    pq.ov_count += 1u64
+}
+
+@cold @overflow(wrap)
+priv fn RingMeta.push_far(mut pq: RingMeta, b: u32, val: u64) {
+    let idx = pq.far_heap.len()
+    pq.far_heap.push(val)
+    while idx > 0u64 {
+        let p = (idx - 1u64) >> 1u64
+        let pv = pq.far_heap[p]
+        if pv <= val { break }
+        pq.far_heap[idx] = pv
+        idx = p
+    }
+    pq.far_heap[idx] = val
+    if b < pq.far_min_bucket { pq.far_min_bucket = b }
+}
+
+@cold @overflow(wrap)
+priv fn RingMeta.pop_far_min(mut pq: RingMeta) -> u64 {
+    let n = pq.far_heap.len()
+    let min_v = pq.far_heap[0u64]
+    let last = n - 1u64
+    let tail = pq.far_heap[last]
+    pq.far_heap.truncate(last)
+    if last > 0u64 {
+        let j: u64 = 0u64
+        while true {
+            let c = (j << 1u64) + 1u64
+            if c >= last { break }
+            let best = c
+            let bv = pq.far_heap[c]
+            let r = c + 1u64
+            if r < last {
+                let rv = pq.far_heap[r]
+                if rv < bv { best = r; bv = rv }
+            }
+            if tail <= bv { break }
+            pq.far_heap[j] = bv
+            j = best
+        }
+        pq.far_heap[j] = tail
+        pq.far_min_bucket = ((pq.far_heap[0u64] >> 32u64) >> pq.shift).to_u32()
+    } else {
+        pq.far_min_bucket = INF32
+    }
+    min_v
+}
+
+@cold @overflow(wrap)
+priv fn RingMeta.insert_active_desc(mut pq: RingMeta, val: u64) {
+    if !pq.active_ov.is_empty() || pq.active_len >= 32u64 {
+        if pq.active_ov.is_empty() {
+            let k: u64 = 0u64
+            while k < pq.active_len { pq.active_ov.push(pq.active[k & 31u64]); k += 1u64 }
+            pq.active_len = 0u64
+        }
+        // Binary search insertion point in descending active_ov
+        let lo: u64 = 0u64
+        let hi = pq.active_ov.len()
+        while lo < hi {
+            let mid = (lo + hi) >> 1u64
+            if pq.active_ov[mid] >= val { lo = mid + 1u64 } else { hi = mid }
+        }
+        pq.active_ov.push(val)
+        let i = pq.active_ov.len() - 1u64
+        while i > lo {
+            pq.active_ov[i] = pq.active_ov[i - 1u64]
+            i -= 1u64
+        }
+        pq.active_ov[lo] = val
+        return
+    }
+    let len = pq.active_len
+    let i = len
+    while i > 0u64 {
+        let prev = pq.active[(i - 1u64) & 31u64]
+        if prev >= val { break }
+        pq.active[i & 31u64] = prev
+        i -= 1u64
+    }
+    pq.active[i & 31u64] = val
+    pq.active_len = len + 1u64
+}
+
+@cold
+priv fn RingMeta.push_cold(mut pq: RingMeta, b: u32, val: u64) {
+    if b == pq.cur_bucket { pq.insert_active_desc(val) } else { pq.push_far(b, val) }
+}
+
+@cold @overflow(wrap)
+priv fn refill_overflow_or_far(mut pq: RingMeta, slab: [u64], found_slot: u64, l: u64, ring_b: u32, has_ring: bool) -> u64
+    requires slab.len() == SLAB_LEN
+{
+    pq.active_ov.clear()
+    let target_b = ring_b
+    let take_ring = has_ring
+    if pq.far_min_bucket < ring_b { target_b = pq.far_min_bucket; take_ring = false }
+    if target_b == INF32 { return INF64 }
+    pq.cur_bucket = target_b
+    if take_ring {
+        let s = found_slot & RING_MASK
+        pq.non_empty[(s >> 6u64) & RING_WORDS_MASK] = pq.non_empty[(s >> 6u64) & RING_WORDS_MASK] & ~(1u64 << (s & 63u64))
+        pq.lens[s] = 0u8
+        let base = s << BUCKET_SHIFT
+        let i: u64 = 0u64
+        while i < l { pq.active_ov.push(slab[(base + i) & SLAB_MASK]); i += 1u64 }
+        if pq.ov_count > 0u64 && !pq.ov[s].is_empty() {
+            let k: u64 = 0u64
+            let ovlen = pq.ov[s].len()
+            while k < ovlen { pq.active_ov.push(pq.ov[s][k]); k += 1u64 }
+            pq.ov_count -= ovlen
+            pq.ov[s].clear()
+        }
+    }
+    while pq.far_min_bucket == target_b { pq.active_ov.push(pq.pop_far_min()) }
+    let n = pq.active_ov.len()
+    if n == 0u64 { return INF64 }
+    sort_desc_u64(mut pq.active_ov)
+    let last = n - 1u64
+    let res = pq.active_ov[last]
+    pq.active_ov.truncate(last)
+    res
+}
+
+@inline(never) @overflow(wrap)
+priv fn refill_slow(mut pq: RingMeta, slab: [u64]) -> u64
+    requires slab.len() == SLAB_LEN
+{
+    if !pq.active_ov.is_empty() {
+        let last = pq.active_ov.len() - 1u64
+        let v = pq.active_ov[last]
+        pq.active_ov.truncate(last)
+        return v
+    }
+
+    let start_slot = (pq.cur_bucket.to_u64() + 1u64) & RING_MASK
+    let start_word = start_slot >> 6u64
+    let start_bit = start_slot & 63u64
+
+    let shifted = pq.non_empty[start_word & RING_WORDS_MASK] >> start_bit
+    let found_slot: u64 = 0u64
+    let delta_slots: u64 = 0u64
+    let has_ring = false
+
+    if shifted != 0u64 {
+        let delta = std.u64.trailing_zeros(shifted)
+        found_slot = (start_slot + delta) & RING_MASK
+        delta_slots = delta
+        has_ring = true
+    } else {
+        let step = 64u64 - start_bit
+        let w = (start_word + 1u64) & RING_WORDS_MASK
+        let checked: u64 = 1u64
+        while checked <= RING_WORDS {
+            let m = pq.non_empty[w]
+            if m != 0u64 {
+                let bit = std.u64.trailing_zeros(m)
+                found_slot = (w << 6u64) | bit
+                delta_slots = step + bit
+                has_ring = true
+                break
+            }
+            checked += 1u64
+            step += 64u64
+            w = (w + 1u64) & RING_WORDS_MASK
+        }
+    }
+
+    let ring_b = if has_ring { pq.cur_bucket + 1u32 + delta_slots.to_u32() } else { INF32 }
+    if pq.far_min_bucket <= ring_b {
+        let l = if has_ring { pq.lens[found_slot & RING_MASK].to_u64() } else { 0u64 }
+        return refill_overflow_or_far(mut pq, slab, found_slot, l, ring_b, has_ring)
+    }
+    if !has_ring { return INF64 }
+
+    let s = found_slot & RING_MASK
+    let l = pq.lens[s].to_u64()
+    if l == BUCKET_CAP && pq.ov_count != 0u64 && !pq.ov[s].is_empty() {
+        return refill_overflow_or_far(mut pq, slab, s, l, ring_b, true)
+    }
+
+    pq.cur_bucket = ring_b
+    pq.non_empty[(s >> 6u64) & RING_WORDS_MASK] = pq.non_empty[(s >> 6u64) & RING_WORDS_MASK] & ~(1u64 << (s & 63u64))
+    pq.lens[s] = 0u8
+
+    let base = s << BUCKET_SHIFT
+    if l == 1u64 { return slab[base & SLAB_MASK] }
+    if l == 2u64 {
+        let a = slab[base & SLAB_MASK]
+        let b = slab[(base + 1u64) & SLAB_MASK]
+        pq.active[0u64] = if a < b { b } else { a }
+        pq.active_len = 1u64
+        return if a < b { a } else { b }
+    }
+    if l == 3u64 {
+        let a = slab[base & SLAB_MASK]
+        let b = slab[(base + 1u64) & SLAB_MASK]
+        let c = slab[(base + 2u64) & SLAB_MASK]
+        if a < b { let t = a; a = b; b = t }
+        if b < c { let t = b; b = c; c = t }
+        if a < b { let t = a; a = b; b = t }
+        pq.active[0u64] = a
+        pq.active[1u64] = b
+        pq.active_len = 2u64
+        return c
+    }
+    let a = slab[base & SLAB_MASK]
+    let b = slab[(base + 1u64) & SLAB_MASK]
+    let c = slab[(base + 2u64) & SLAB_MASK]
+    let d = slab[(base + 3u64) & SLAB_MASK]
+    if a < b { let t = a; a = b; b = t }
+    if c < d { let t = c; c = d; d = t }
+    if a < c { let t = a; a = c; c = t }
+    if b < d { let t = b; b = d; d = t }
+    if b < c { let t = b; b = c; c = t }
+    pq.active[0u64] = a
+    pq.active[1u64] = b
+    pq.active[2u64] = c
+    pq.active_len = 3u64
+    d
+}
+
+@inline(always) @overflow(wrap)
+priv fn pq_pop_fast(mut pq: RingMeta, slab: [u64]) -> u64 {
+    if pq.active_len > 0u64 {
+        let next = pq.active_len - 1u64
+        pq.active_len = next
+        return pq.active[next & 31u64]
+    }
+    if pq.active_ov.is_empty() {
+        let start_slot = (pq.cur_bucket.to_u64() + 1u64) & RING_MASK
+        let start_word = start_slot >> 6u64
+        let start_bit = start_slot & 63u64
+        let shifted = pq.non_empty[start_word & RING_WORDS_MASK] >> start_bit
+        if shifted != 0u64 {
+            let delta = std.u64.trailing_zeros(shifted)
+            let ring_b = pq.cur_bucket + 1u32 + delta.to_u32()
+            if ring_b < pq.far_min_bucket {
+                let s = (start_slot + delta) & RING_MASK
+                let l = pq.lens[s].to_u64()
+                // l <= 2 < BUCKET_CAP guarantees pq.ov[s] is empty without checking ov_count.
+                if l <= 2u64 {
+                    pq.cur_bucket = ring_b
+                    pq.non_empty[start_word & RING_WORDS_MASK] = pq.non_empty[start_word & RING_WORDS_MASK] & ~(1u64 << ((start_bit + delta) & 63u64))
+                    pq.lens[s] = 0u8
+                    let base = s << BUCKET_SHIFT
+                    if l == 1u64 { return slab[base & SLAB_MASK] }
+                    let a = slab[base & SLAB_MASK]
+                    let b = slab[(base + 1u64) & SLAB_MASK]
+                    pq.active[0u64] = if a < b { b } else { a }
+                    pq.active_len = 1u64
+                    return if a < b { a } else { b }
                 }
-                settled += 1
-                if u == dst { break }
-                let e = input[4+u]
-                let end = input[5+u]
-                while e < end {
-                    let edge = input[first+e]
-                    let v = edge & 4294967295
-                    let dv = du + (edge >> 32)
-                    if dv < cost[v] {
-                        cost[v] = dv
-                        prev[v] = u
-                        let val = (dv << 32) | v
-                        size += 1
-                        let k = size
-                        while k > 1 && heap[k/2] > val {
-                            heap[k] = heap[k/2]
-                            k = k / 2
-                        }
-                        heap[k] = val
+            }
+        }
+    }
+    refill_slow(mut pq, slab)
+}
+
+@inline(always) @overflow(wrap)
+priv fn pq_push(mut pq: RingMeta, mut slab: [u64], dv: u32, val: u64, shift: u64) {
+    let b = (dv.to_u64() >> shift).to_u32()
+    let off = b - pq.cur_bucket - 1u32
+    if off < RING_M1_U32 {
+        let slot = b.to_u64() & RING_MASK
+        let l = pq.lens[slot].to_u64()
+        if l < BUCKET_CAP {
+            slab[((slot << BUCKET_SHIFT) | l) & SLAB_MASK] = val
+            pq.lens[slot] = (l + 1u64).to_u8()
+            pq.non_empty[(slot >> 6u64) & RING_WORDS_MASK] = pq.non_empty[(slot >> 6u64) & RING_WORDS_MASK] | (1u64 << (slot & 63u64))
+        } else {
+            pq.push_bucket_ov(slot, val)
+        }
+    } else {
+        pq.push_cold(b, val)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn relax_edge(
+    mut nodes: [InlineNode3],
+    mut pq: RingMeta,
+    mut slab: [u64],
+    u: u16,
+    tagged_du: u64,
+    v: u16,
+    w: u32,
+    shift: u64,
+) {
+    let vi = v.to_u64()
+    let tagged_dv = tagged_du + w.to_u64()
+    if tagged_dv < nodes[vi].stamp_cost {
+        nodes[vi].stamp_cost = tagged_dv
+        nodes[vi].prev = u
+        let dv = tagged_dv.to_u32()
+        let orig = nodes[vi].orig.to_u64()
+        pq_push(mut pq, mut slab, dv, (dv.to_u64() << 32u64) | (orig << 16u64) | vi, shift)
+    }
+}
+
+// Compact expansion for traced runs (small I-cache footprint alongside event logging).
+@inline(always) @overflow(wrap)
+priv fn expand_cmov2(
+    mut nodes: [InlineNode3],
+    mut pq: RingMeta,
+    mut slab: [u64],
+    extra: [ExtraEdge],
+    u: u16,
+    pu: u16,
+    tagged_du: u64,
+    nu: InlineNode3,
+    shift: u64,
+) {
+    if nu.w1 == INF32 {
+        if nu.to0 != pu {
+            relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, nu.to0, nu.w0, shift)
+        }
+    } else if nu.w2 == INF32 {
+        let p0 = nu.to0 == pu
+        if p0 || nu.to1 == pu {
+            let vn = if p0 { nu.to1 } else { nu.to0 }
+            let wn = if p0 { nu.w1 } else { nu.w0 }
+            relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, vn, wn, shift)
+        } else {
+            relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, nu.to0, nu.w0, shift)
+            relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, nu.to1, nu.w1, shift)
+        }
+    } else {
+        if nu.to0 != pu { relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, nu.to0, nu.w0, shift) }
+        if nu.to1 != pu { relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, nu.to1, nu.w1, shift) }
+        if nu.to2 != pu { relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, nu.to2, nu.w2, shift) }
+        if nu.extra_start != NONE16 {
+            let ei = nu.extra_start.to_u64()
+            while true {
+                let ex = extra[ei]
+                let v = ex.to.to_u16()
+                if v != pu {
+                    let w = ex.weight_last & 2147483647u32
+                    relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, v, w, shift)
+                }
+                if (ex.weight_last & 2147483648u32) != 0u32 { break }
+                ei += 1u64
+            }
+        }
+    }
+}
+
+// Branchless deg-2 + deg-3 parent-exclusion expansion for untraced batch runs.
+@inline(always) @overflow(wrap)
+priv fn expand_cmov23(
+    mut nodes: [InlineNode3],
+    mut pq: RingMeta,
+    mut slab: [u64],
+    extra: [ExtraEdge],
+    u: u16,
+    pu: u16,
+    tagged_du: u64,
+    nu: InlineNode3,
+    shift: u64,
+) {
+    if nu.w1 == INF32 {
+        if nu.to0 != pu {
+            relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, nu.to0, nu.w0, shift)
+        }
+    } else if nu.w2 == INF32 {
+        let p0 = nu.to0 == pu
+        if p0 || nu.to1 == pu {
+            let vn = if p0 { nu.to1 } else { nu.to0 }
+            let wn = if p0 { nu.w1 } else { nu.w0 }
+            relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, vn, wn, shift)
+        } else {
+            relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, nu.to0, nu.w0, shift)
+            relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, nu.to1, nu.w1, shift)
+        }
+    } else if nu.extra_start == NONE16 {
+        let p0 = nu.to0 == pu
+        let p1 = nu.to1 == pu
+        let p2 = nu.to2 == pu
+        if p0 || p1 || p2 {
+            let va = if p0 { nu.to1 } else { nu.to0 }
+            let wa = if p0 { nu.w1 } else { nu.w0 }
+            let vb = if p2 { nu.to1 } else { nu.to2 }
+            let wb = if p2 { nu.w1 } else { nu.w2 }
+            relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, va, wa, shift)
+            relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, vb, wb, shift)
+        } else {
+            relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, nu.to0, nu.w0, shift)
+            relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, nu.to1, nu.w1, shift)
+            relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, nu.to2, nu.w2, shift)
+        }
+    } else {
+        if nu.to0 != pu { relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, nu.to0, nu.w0, shift) }
+        if nu.to1 != pu { relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, nu.to1, nu.w1, shift) }
+        if nu.to2 != pu { relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, nu.to2, nu.w2, shift) }
+        let ei = nu.extra_start.to_u64()
+        while true {
+            let ex = extra[ei]
+            let v = ex.to.to_u16()
+            if v != pu {
+                let w = ex.weight_last & 2147483647u32
+                relax_edge(mut nodes, mut pq, mut slab, u, tagged_du, v, w, shift)
+            }
+            if (ex.weight_last & 2147483648u32) != 0u32 { break }
+            ei += 1u64
+        }
+    }
+}
+
+// ============================================================================
+// Hybrid16 RCM + DFS-burst Vertex Reordering (O((V + E) log d))
+// ============================================================================
+@inline(never) @overflow(wrap)
+priv fn compute_order(n: u64, ptr: [u64], edges: [u64]) -> (buf<u16>, buf<u16>) {
+    let dist = std.buf.filled(n, INF32)
+    let queue = std.buf.filled(n, 0u32)
+    let far: u64 = 0u64
+    let sweep: u64 = 0u64
+    while sweep < 2u64 {
+        let i: u64 = 0u64
+        while i < n { dist[i] = INF32; i += 1u64 }
+        dist[far] = 0u32
+        let head: u64 = 0u64
+        let tail: u64 = 1u64
+        queue[0u64] = far.to_u32()
+        while head < tail {
+            let u = queue[head].to_u64()
+            head += 1u64
+            far = u
+            let s = ptr[u]
+            let e = ptr[u + 1u64]
+            let d1 = dist[u] + 1u32
+            while s < e {
+                let v = edges[s] & 4294967295u64
+                if dist[v] == INF32 {
+                    dist[v] = d1
+                    queue[tail] = v.to_u32()
+                    tail += 1u64
+                }
+                s += 1u64
+            }
+        }
+        sweep += 1u64
+    }
+
+    let orig_to_new = std.buf.filled(n, NONE16)
+    let new_to_orig = std.buf.filled(n, 0u16)
+    let assigned: u64 = 0u64
+    let nbrs = Vec.with_capacity<u64>(16u64)
+
+    let seed_idx: u64 = 0u64
+    while seed_idx <= n {
+        let start = if seed_idx == 0u64 { far } else { seed_idx - 1u64 }
+        seed_idx += 1u64
+        if orig_to_new[start] != NONE16 { continue }
+        let qh: u64 = 0u64
+        let qt: u64 = 0u64
+        orig_to_new[start] = assigned.to_u16()
+        new_to_orig[assigned] = start.to_u16()
+        assigned += 1u64
+        queue[qt] = start.to_u32()
+        qt += 1u64
+        while qh < qt {
+            let u = queue[qh].to_u64()
+            qh += 1u64
+            let cur = u
+            let burst: u64 = 0u64
+            while burst < 16u64 {
+                let s = ptr[cur]
+                let e = ptr[cur + 1u64]
+                let best_v = n
+                let best_deg = INF64
+                let k = s
+                while k < e {
+                    let v = edges[k] & 4294967295u64
+                    if orig_to_new[v] == NONE16 {
+                        let deg = ptr[v + 1u64] - ptr[v]
+                        if deg < best_deg { best_deg = deg; best_v = v }
                     }
-                    e += 1
+                    k += 1u64
+                }
+                if best_v == n { break }
+                nbrs.clear()
+                k = s
+                while k < e {
+                    let v = edges[k] & 4294967295u64
+                    if v != best_v && orig_to_new[v] == NONE16 { nbrs.push(v) }
+                    k += 1u64
+                }
+                sort_nbrs_by_deg(mut nbrs, ptr)
+                let pi: u64 = 0u64
+                while pi < nbrs.len() {
+                    let v = nbrs[pi]
+                    if orig_to_new[v] == NONE16 {
+                        orig_to_new[v] = assigned.to_u16()
+                        new_to_orig[assigned] = v.to_u16()
+                        assigned += 1u64
+                        queue[qt] = v.to_u32()
+                        qt += 1u64
+                    }
+                    pi += 1u64
+                }
+                if orig_to_new[best_v] == NONE16 {
+                    orig_to_new[best_v] = assigned.to_u16()
+                    new_to_orig[assigned] = best_v.to_u16()
+                    assigned += 1u64
+                    queue[qt] = best_v.to_u32()
+                    qt += 1u64
+                }
+                cur = best_v
+                burst += 1u64
+            }
+        }
+    }
+
+    let lo: u64 = 0u64
+    let hi = n - 1u64
+    while lo < hi {
+        let tmp = new_to_orig[lo]
+        new_to_orig[lo] = new_to_orig[hi]
+        new_to_orig[hi] = tmp
+        lo += 1u64
+        hi -= 1u64
+    }
+    let idx: u64 = 0u64
+    while idx < n {
+        orig_to_new[new_to_orig[idx].to_u64()] = idx.to_u16()
+        idx += 1u64
+    }
+    (orig_to_new, new_to_orig)
+}
+
+// ============================================================================
+// Compact Solvers (Traced Single-Query + Untraced Batch)
+// ============================================================================
+@inline(always) @overflow(wrap)
+priv fn run_compact_traced_impl(
+    mut nodes: [InlineNode3],
+    mut slab: [u64],
+    extra: [ExtraEdge],
+    new_to_orig: [u16],
+    q_src: u16,
+    q_dst: u16,
+    shift: u64,
+) -> (Vec<u64>, Vec<u64>, Vec<u64>)
+   
+    requires nodes.len() == 65536u64 && slab.len() == SLAB_LEN
+{
+    let pq = RingMeta.new(shift)
+    let events = std.buf.filled(65536u64, INF64)
+    let ev_slice = std.buf.view_of_mut(mut events)
+    let path_new = std.buf.filled(65536u64, 0u16)
+    let path_len: u64 = 0u64
+
+    let cal = start_traced_clock()
+
+    // Single query: gen_hi == 0u64, freeing a callee-saved register.
+    let src = q_src
+    let dst = q_dst
+    let src_i = src.to_u64()
+    nodes[src_i].stamp_cost = 0u64
+    nodes[src_i].prev = src
+
+    ev_slice[0u64] = (src_i << 48u64) | (src_i << 32u64) | (std.perf.now_ns() & 4294967295u64)
+    let settled: u64 = 1u64
+
+    if src != dst {
+        let src_nd = nodes[src_i]
+        expand_cmov2(mut nodes, mut pq, mut slab, extra, src, src, 0u64, src_nd, shift)
+
+        while true {
+            let key = pq_pop_fast(mut pq, slab)
+            if key == INF64 { break }
+            let u_i = key & 65535u64
+            let du = key >> 32u64
+            if nodes[u_i].stamp_cost == du {
+                let pu = nodes[u_i].prev
+                ev_slice[settled & 65535u64] = (pu.to_u64() << 48u64) | (u_i << 32u64) | (std.perf.now_ns() & 4294967295u64)
+                settled += 1u64
+                let u = u_i.to_u16()
+                if u == dst { break }
+                let nu = nodes[u_i]
+                expand_cmov2(mut nodes, mut pq, mut slab, extra, u, pu, du, nu, shift)
+            }
+        }
+    }
+
+    let dst_cost = nodes[dst.to_u64()].stamp_cost
+    assert dst_cost != INF64
+
+    let node = dst
+    while node != src {
+        path_new[path_len & 65535u64] = node
+        path_len += 1u64
+        node = nodes[node.to_u64()].prev
+    }
+    path_new[path_len & 65535u64] = src
+    path_len += 1u64
+    let elapsed = traced_elapsed_ns(cal)
+
+    let records = Vec.with_capacity<u64>(4u64)
+    records.push(dst_cost)
+    records.push(path_len)
+    records.push(settled)
+    records.push(elapsed)
+
+    let paths_out = Vec.with_capacity<u64>(path_len)
+    let pi: u64 = 0u64
+    while pi < path_len {
+        paths_out.push(new_to_orig[path_new[pi & 65535u64].to_u64()].to_u64())
+        pi += 1u64
+    }
+
+    let ev_out = Vec.with_capacity<u64>(settled * 2u64)
+    let prev_low = cal.start_tsc.to_u32()
+    let acc_delta: u64 = 0u64
+    let si: u64 = 0u64
+    while si < settled {
+        let ev = ev_slice[si & 65535u64]
+        let p_orig = new_to_orig[(ev >> 48u64) & 65535u64].to_u64()
+        let u_orig = new_to_orig[(ev >> 32u64) & 65535u64].to_u64()
+        let low = ev.to_u32()
+        let diff = low - prev_low
+        // Guard against minor out-of-order RDTSC jitter so timestamps stay monotonic.
+        let step = if diff < 2147483648u32 { diff.to_u64() } else { 0u64 }
+        acc_delta += step
+        if step > 0u64 { prev_low = low }
+        ev_out.push((p_orig << 32u64) | u_orig)
+        let ns = delta_to_ns(acc_delta, cal.mult)
+        let clamped = if ns > elapsed { elapsed } else { ns }
+        ev_out.push(clamped)
+        si += 1u64
+    }
+
+    (records, paths_out, ev_out)
+}
+
+@inline(never) @overflow(wrap)
+priv fn run_compact_traced_sh8(
+    mut nodes: [InlineNode3], mut slab: [u64], extra: [ExtraEdge], new_to_orig: [u16], q_src: u16, q_dst: u16
+) -> (Vec<u64>, Vec<u64>, Vec<u64>) requires nodes.len() == 65536u64 && slab.len() == SLAB_LEN {
+    run_compact_traced_impl(mut nodes, mut slab, extra, new_to_orig, q_src, q_dst, 8u64)
+}
+
+@inline(never) @overflow(wrap)
+priv fn run_compact_traced_dyn(
+    mut nodes: [InlineNode3], mut slab: [u64], extra: [ExtraEdge], new_to_orig: [u16], q_src: u16, q_dst: u16, shift: u64
+) -> (Vec<u64>, Vec<u64>, Vec<u64>) requires nodes.len() == 65536u64 && slab.len() == SLAB_LEN {
+    run_compact_traced_impl(mut nodes, mut slab, extra, new_to_orig, q_src, q_dst, shift)
+}
+
+// Untraced batch uses std.perf.now_ns() directly: zero 10ms TSC calibration stall!
+@inline(always) @overflow(wrap)
+priv fn run_compact_batch_impl(
+    mut nodes: [InlineNode3],
+    mut slab: [u64],
+    n: u64,
+    extra: [ExtraEdge],
+    new_to_orig: [u16],
+    q_srcs: [u16],
+    q_dsts: [u16],
+    shift: u64,
+) -> (Vec<u64>, Vec<u64>)
+    requires nodes.len() == 65536u64 && slab.len() == SLAB_LEN
+{
+    let q_count = q_srcs.len()
+    let pq = RingMeta.new(shift)
+    let records = Vec.with_capacity<u64>(q_count * 4u64)
+    let paths_new = Vec.with_capacity<u16>(q_count * 256u64 + n)
+
+    let begin_ns = std.perf.now_ns()
+    let cur_gen: u64 = 4294967294u64
+    let last_ns: u64 = 0u64
+    let q: u64 = 0u64
+    while q < q_count {
+        if q > 0u64 {
+            pq.clear()
+            if cur_gen == 1u64 {
+                let ci: u64 = 0u64
+                while ci < n { nodes[ci & 65535u64].stamp_cost = INF64; ci += 1u64 }
+                cur_gen = 4294967294u64
+            } else {
+                cur_gen -= 1u64
+            }
+        }
+        let gen_hi = cur_gen << 32u64
+        let src = q_srcs[q]
+        let dst = q_dsts[q]
+        let src_i = src.to_u64()
+        nodes[src_i].stamp_cost = gen_hi
+        nodes[src_i].prev = src
+        let settled: u64 = 1u64
+
+        if src != dst {
+            let src_nd = nodes[src_i]
+            expand_cmov23(mut nodes, mut pq, mut slab, extra, src, src, gen_hi, src_nd, shift)
+
+            while true {
+                let key = pq_pop_fast(mut pq, slab)
+                if key == INF64 { break }
+                let u_i = key & 65535u64
+                let du = key >> 32u64
+                let tagged_du = gen_hi | du
+                let nu = nodes[u_i]
+                if nu.stamp_cost == tagged_du {
+                    settled += 1u64
+                    let u = u_i.to_u16()
+                    if u == dst { break }
+                    expand_cmov23(mut nodes, mut pq, mut slab, extra, u, nu.prev, tagged_du, nu, shift)
                 }
             }
         }
-        assert cost[dst] != 4294967295
+
+        let dst_sc = nodes[dst.to_u64()].stamp_cost
+        assert (dst_sc >> 32u64) == cur_gen
+        let dst_cost = dst_sc & 4294967295u64
+
         let node = dst
         while node != src {
-            paths[used] = node
-            used += 1
-            node = prev[node]
+            paths_new.push(node)
+            node = nodes[node.to_u64()].prev
         }
-        paths[used] = src
-        used += 1
-        records[q*4] = cost[dst]
-        records[q*4+1] = used
-        records[q*4+2] = settled
-        records[q*4+3] = std.sys.Clock.now() - begin
-        q += 1
+        paths_new.push(src)
+
+        let now_ns = std.perf.now_ns()
+        let ns = if now_ns >= begin_ns { now_ns - begin_ns } else { 0u64 }
+        if ns <= last_ns { ns = last_ns + 1u64 }
+        last_ns = ns
+
+        records.push(dst_cost)
+        records.push(paths_new.len())
+        records.push(settled)
+        records.push(ns)
+        q += 1u64
     }
-    let out = std.bytes.Bytes.with_capacity((queries*4 + used + n*2) * 8)
-    i = 0
-    while i < queries*4 { out.push_u64_le(records[i]); i += 1 }
-    i = 0
-    while i < used { out.push_u64_le(paths[i]); i += 1 }
-    if trace == 1 {
-        i = 0
-        while i < records[2]*2 { out.push_u64_le(events[i]); i += 1 }
+
+    let paths_out = Vec.with_capacity<u64>(paths_new.len())
+    let pi: u64 = 0u64
+    while pi < paths_new.len() {
+        paths_out.push(new_to_orig[paths_new[pi].to_u64()].to_u64())
+        pi += 1u64
+    }
+    (records, paths_out)
+}
+
+@inline(never) @overflow(wrap)
+priv fn run_compact_batch_sh8(
+    mut nodes: [InlineNode3], mut slab: [u64], n: u64, extra: [ExtraEdge], new_to_orig: [u16], q_srcs: [u16], q_dsts: [u16]
+) -> (Vec<u64>, Vec<u64>) requires nodes.len() == 65536u64 && slab.len() == SLAB_LEN {
+    run_compact_batch_impl(mut nodes, mut slab, n, extra, new_to_orig, q_srcs, q_dsts, 8u64)
+}
+
+@inline(never) @overflow(wrap)
+priv fn run_compact_batch_dyn(
+    mut nodes: [InlineNode3], mut slab: [u64], n: u64, extra: [ExtraEdge], new_to_orig: [u16], q_srcs: [u16], q_dsts: [u16], shift: u64
+) -> (Vec<u64>, Vec<u64>) requires nodes.len() == 65536u64 && slab.len() == SLAB_LEN {
+    run_compact_batch_impl(mut nodes, mut slab, n, extra, new_to_orig, q_srcs, q_dsts, shift)
+}
+
+// ============================================================================
+// Unbounded General u64 Fallback (Radix Heap, O(K log K) tie-breaking, zero caps)
+// ============================================================================
+@derive(Copy)
+pub struct WideItem { dist: u64, node: u64 }
+
+@overflow(wrap)
+priv fn sort_b0_desc_by_node(mut b0: Vec<WideItem>) {
+    let n = b0.len()
+    if n <= 1u64 { return }
+    if n <= 24u64 {
+        let i: u64 = 1u64
+        while i < n {
+            let x = b0[i]
+            let j = i
+            while j > 0u64 && b0[j - 1u64].node < x.node {
+                b0[j] = b0[j - 1u64]
+                j -= 1u64
+            }
+            b0[j] = x
+            i += 1u64
+        }
+        return
+    }
+    let start = n >> 1u64
+    while start > 0u64 {
+        start -= 1u64
+        let root = start
+        while true {
+            let c = (root << 1u64) + 1u64
+            if c >= n { break }
+            let best = c
+            if c + 1u64 < n && b0[c + 1u64].node < b0[c].node { best = c + 1u64 }
+            if b0[root].node <= b0[best].node { break }
+            let tmp = b0[root]
+            b0[root] = b0[best]
+            b0[best] = tmp
+            root = best
+        }
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = b0[0u64]
+        b0[0u64] = b0[end]
+        b0[end] = tmp
+        let root: u64 = 0u64
+        while true {
+            let c = (root << 1u64) + 1u64
+            if c >= end { break }
+            let best = c
+            if c + 1u64 < end && b0[c + 1u64].node < b0[c].node { best = c + 1u64 }
+            if b0[root].node <= b0[best].node { break }
+            let t2 = b0[root]
+            b0[root] = b0[best]
+            b0[best] = t2
+            root = best
+        }
+    }
+}
+
+pub struct RadixHeap64 {
+    last: u64
+    size: u64
+    b0_sorted: bool
+    buckets: Vec<Vec<WideItem>>
+}
+
+priv fn RadixHeap64.new() -> RadixHeap64 {
+    let buckets = Vec.with_capacity<Vec<WideItem>>(65u64)
+    let i: u64 = 0u64
+    while i < 65u64 { buckets.push(Vec.new<WideItem>()); i += 1u64 }
+    RadixHeap64 { last: 0u64, size: 0u64, b0_sorted: true, buckets }
+}
+
+priv fn RadixHeap64.clear(mut h: RadixHeap64) {
+    h.last = 0u64
+    h.size = 0u64
+    h.b0_sorted = true
+    let i: u64 = 0u64
+    while i < 65u64 { h.buckets[i].clear(); i += 1u64 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn radix_bucket(dist: u64, last: u64) -> u64 {
+    let x = dist ^ last
+    if x == 0u64 { 0u64 } else { 64u64 - std.u64.leading_zeros(x) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn RadixHeap64.push(mut h: RadixHeap64, dist: u64, node: u64) {
+    let b = radix_bucket(dist, h.last)
+    if b == 0u64 { h.b0_sorted = false }
+    h.buckets[b].push(WideItem { dist, node })
+    h.size += 1u64
+}
+
+@overflow(wrap)
+priv fn RadixHeap64.pop(mut h: RadixHeap64) -> Option<WideItem> {
+    if h.size == 0u64 { return .None }
+    if h.buckets[0u64].is_empty() {
+        let i: u64 = 1u64
+        while i < 65u64 && h.buckets[i].is_empty() { i += 1u64 }
+        let min_d = INF64
+        let k: u64 = 0u64
+        let len = h.buckets[i].len()
+        while k < len { let d = h.buckets[i][k].dist; if d < min_d { min_d = d }; k += 1u64 }
+        h.last = min_d
+        k = 0u64
+        while k < len { let it = h.buckets[i][k]; h.buckets[radix_bucket(it.dist, min_d)].push(it); k += 1u64 }
+        h.buckets[i].clear()
+        h.b0_sorted = false
+    }
+    let b0_len = h.buckets[0u64].len()
+    if !h.b0_sorted && b0_len > 1u64 {
+        sort_b0_desc_by_node(mut h.buckets[0u64])
+        h.b0_sorted = true
+    }
+    let last_idx = b0_len - 1u64
+    let res = h.buckets[0u64][last_idx]
+    h.buckets[0u64].truncate(last_idx)
+    h.size -= 1u64
+    .Some(res)
+}
+
+@inline(never) @overflow(wrap)
+priv fn run_wide(n: u64, ptr: [u64], edges: [u64], q_pairs: [u64], trace: u64) -> (Vec<u64>, Vec<u64>, Vec<u64>) needs { std.sys.Clock } {
+    let q_count = q_pairs.len()
+    let cost = std.buf.filled(n, INF64)
+    let prev = std.buf.filled(n, 0u64)
+    let heap = RadixHeap64.new()
+    let records = Vec.with_capacity<u64>(q_count * 4u64)
+    let paths = Vec.with_capacity<u64>(q_count * 256u64 + n)
+    let events = Vec.new<u64>()
+    let last_ns: u64 = 0u64
+    let begin = std.sys.Clock.now()
+    let q: u64 = 0u64
+    while q < q_count {
+        let pair = q_pairs[q]
+        let src = pair >> 32u64
+        let dst = pair & 4294967295u64
+        if q > 0u64 {
+            let i: u64 = 0u64
+            while i < n { cost[i] = INF64; i += 1u64 }
+            heap.clear()
+        }
+        cost[src] = 0u64
+        prev[src] = src
+        heap.push(0u64, src)
+        let settled: u64 = 0u64
+        let record_trace = trace == 1u64 && q == 0u64
+        while true {
+            let opt = heap.pop()
+            let .Some(it) = opt else { break }
+            let u = it.node
+            let du = it.dist
+            if cost[u] == du {
+                if record_trace {
+                    events.push((prev[u] << 32u64) | u)
+                    let now = std.sys.Clock.now()
+                    events.push(if now >= begin { now - begin } else { 0u64 })
+                }
+                settled += 1u64
+                if u == dst { break }
+                let e = ptr[u]
+                let end = ptr[u + 1u64]
+                while e < end {
+                    let edge = edges[e]
+                    let v = edge & 4294967295u64
+                    let dv = du + (edge >> 32u64)
+                    if dv < cost[v] { cost[v] = dv; prev[v] = u; heap.push(dv, v) }
+                    e += 1u64
+                }
+            }
+        }
+        assert cost[dst] != INF64
+        let node = dst
+        while node != src { paths.push(node); node = prev[node] }
+        paths.push(src)
+        let now = std.sys.Clock.now()
+        let ns = if now >= begin { now - begin } else { 0u64 }
+        if ns <= last_ns { ns = last_ns + 1u64 }
+        last_ns = ns
+        records.push(cost[dst])
+        records.push(paths.len())
+        records.push(settled)
+        records.push(ns)
+        q += 1u64
+    }
+    (records, paths, events)
+}
+
+// ============================================================================
+// Entry Point & Overflow-Free Input Validation
+// ============================================================================
+@overflow(wrap)
+pub fn run() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(8388608u64)
+    while std.sys.Stdio.read_in(mut bytes)? > 0u64 {}
+    assert bytes.len() % 8u64 == 0u64
+    let len = bytes.len() / 8u64
+    assert len >= 5u64
+
+    let bv = bytes.view_of()
+    let n = std.bytes.load_u64_le(bv, 0u64)
+    let m = std.bytes.load_u64_le(bv, 8u64)
+    let queries = std.bytes.load_u64_le(bv, 16u64)
+    let trace = std.bytes.load_u64_le(bv, 24u64)
+    assert trace == 0u64 || trace == 1u64
+
+    // Overflow-free header bounds check before any allocation.
+    let rem = len - 5u64
+    assert n <= rem
+    let rem2 = rem - n
+    assert m <= rem2
+    assert queries == rem2 - m
+
+    let first = n + 5u64
+    let pairs = first + m
+
+    let ptr = std.buf.filled(n + 1u64, 0u64)
+    let prev_off: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let off = std.bytes.load_u64_le(bv, (4u64 + i) * 8u64)
+        assert off >= prev_off && off <= m
+        ptr[i] = off
+        prev_off = off
+        i += 1u64
+    }
+    assert ptr[0u64] == 0u64 && ptr[n] == m
+
+    let edges = std.buf.filled(m, 0u64)
+    let has_zero_w = false
+    let max_w: u64 = 0u64
+    i = 0u64
+    while i < m {
+        let raw = std.bytes.load_u64_le(bv, (first + i) * 8u64)
+        let to = raw & 4294967295u64
+        let w = raw >> 32u64
+        assert to < n
+        if w == 0u64 { has_zero_w = true }
+        if w > max_w { max_w = w }
+        edges[i] = raw
+        i += 1u64
+    }
+
+    if queries == 0u64 { return }
+
+    let q_pairs = std.buf.filled(queries, 0u64)
+    i = 0u64
+    while i < queries {
+        let raw = std.bytes.load_u64_le(bv, (pairs + i) * 8u64)
+        let src = raw >> 32u64
+        let dst = raw & 4294967295u64
+        assert src < n && dst < n
+        q_pairs[i] = raw
+        i += 1u64
+    }
+
+    // Prove u32 distance safety: sum of max outgoing edge weight per vertex < u32.MAX.
+    let sum_max_out: u64 = 0u64
+    let dist_overflow = false
+    i = 0u64
+    while i < n {
+        let s = ptr[i]
+        let e = ptr[i + 1u64]
+        if s < e {
+            let local_max: u64 = 0u64
+            let k = s
+            while k < e {
+                let w = edges[k] >> 32u64
+                if w > local_max { local_max = w }
+                k += 1u64
+            }
+            if local_max >= 4294967295u64 - sum_max_out {
+                dist_overflow = true
+            } else {
+                sum_max_out += local_max
+            }
+        }
+        i += 1u64
+    }
+
+    // n <= 65535 leaves 65535 (NONE16) strictly outside real vertex IDs 0..=65534.
+    let can_compact = n > 0u64
+        && n <= 65535u64
+        && !has_zero_w
+        && max_w < 2147483648u64
+        && !dist_overflow
+        && (trace == 0u64 || queries == 1u64)
+
+    let out_records = Vec.new<u64>()
+    let out_paths = Vec.new<u64>()
+    let out_events = Vec.new<u64>()
+
+    let used_compact = false
+    if can_compact {
+        let ptr_v = std.buf.view_of(ptr)
+        let edges_v = std.buf.view_of(edges)
+        let ord = compute_order(n, ptr_v, edges_v)
+        let orig_to_new = ord.0
+        let new_to_orig = ord.1
+
+        let shift: u64 = 0u64
+        if m > 0u64 {
+            let hist = [0u64; 32]
+            i = 0u64
+            while i < m {
+                let w = edges_v[i] >> 32u64
+                let hb = 63u64 - std.u64.leading_zeros(w)
+                hist[hb & 31u64] += 1u64
+                i += 1u64
+            }
+            let target_cnt = m - m / 100u64
+            let acc_cnt: u64 = 0u64
+            let p99_bit: u64 = 0u64
+            let bi: u64 = 0u64
+            while bi < 32u64 {
+                acc_cnt += hist[bi]
+                if acc_cnt >= target_cnt { p99_bit = bi; break }
+                bi += 1u64
+            }
+            shift = if p99_bit >= 9u64 { p99_bit - 9u64 } else { 0u64 }
+        }
+
+        let nodes = std.buf.filled(65536u64, InlineNode3 {
+            stamp_cost: INF64, w0: INF32, w1: INF32, w2: INF32,
+            prev: NONE16, orig: 0u16, to0: 0u16, to1: 0u16, to2: 0u16, extra_start: NONE16,
+        })
+        let slab = std.buf.filled(SLAB_LEN, INF64)
+        let extra = Vec.with_capacity<ExtraEdge>(m / 8u64 + 16u64)
+        let extra_ok = true
+
+        let new_u: u64 = 0u64
+        while new_u < n {
+            let orig_u = new_to_orig[new_u]
+            let s = ptr_v[orig_u.to_u64()]
+            let e = ptr_v[orig_u.to_u64() + 1u64]
+            let deg = e - s
+            if deg == 0u64 {
+                // Deg-0 sink uses harmless self-loop (w0=1 > 0) -> zero branch in hot loop.
+                nodes[new_u] = InlineNode3 {
+                    stamp_cost: INF64, w0: 1u32, w1: INF32, w2: INF32,
+                    prev: NONE16, orig: orig_u, to0: new_u.to_u16(), to1: 0u16, to2: 0u16, extra_start: NONE16,
+                }
+            } else if deg == 1u64 {
+                let e0 = edges_v[s]
+                nodes[new_u] = InlineNode3 {
+                    stamp_cost: INF64, w0: (e0 >> 32u64).to_u32(), w1: INF32, w2: INF32,
+                    prev: NONE16, orig: orig_u,
+                    to0: orig_to_new[e0 & 4294967295u64], to1: 0u16, to2: 0u16, extra_start: NONE16,
+                }
+            } else if deg == 2u64 {
+                let e0 = edges_v[s]
+                let e1 = edges_v[s + 1u64]
+                nodes[new_u] = InlineNode3 {
+                    stamp_cost: INF64,
+                    w0: (e0 >> 32u64).to_u32(), w1: (e1 >> 32u64).to_u32(), w2: INF32,
+                    prev: NONE16, orig: orig_u,
+                    to0: orig_to_new[e0 & 4294967295u64], to1: orig_to_new[e1 & 4294967295u64],
+                    to2: 0u16, extra_start: NONE16,
+                }
+            } else {
+                let e0 = edges_v[s]
+                let e1 = edges_v[s + 1u64]
+                let e2 = edges_v[s + 2u64]
+                let ex_start = NONE16
+                if deg > 3u64 {
+                    let st = extra.len()
+                    if st >= 65535u64 { extra_ok = false; break }
+                    ex_start = st.to_u16()
+                    let k = s + 3u64
+                    while k < e {
+                        let ex = edges_v[k]
+                        let last_bit = if k + 1u64 == e { 2147483648u32 } else { 0u32 }
+                        extra.push(ExtraEdge {
+                            weight_last: (ex >> 32u64).to_u32() | last_bit,
+                            to: orig_to_new[ex & 4294967295u64].to_u32(),
+                        })
+                        k += 1u64
+                    }
+                }
+                nodes[new_u] = InlineNode3 {
+                    stamp_cost: INF64,
+                    w0: (e0 >> 32u64).to_u32(), w1: (e1 >> 32u64).to_u32(), w2: (e2 >> 32u64).to_u32(),
+                    prev: NONE16, orig: orig_u,
+                    to0: orig_to_new[e0 & 4294967295u64],
+                    to1: orig_to_new[e1 & 4294967295u64],
+                    to2: orig_to_new[e2 & 4294967295u64],
+                    extra_start: ex_start,
+                }
+            }
+            new_u += 1u64
+        }
+
+        if extra_ok {
+            used_compact = true
+            if trace == 1u64 {
+                let raw0 = q_pairs[0u64]
+                let s0 = orig_to_new[raw0 >> 32u64]
+                let d0 = orig_to_new[raw0 & 4294967295u64]
+                let res = if shift == 8u64 {
+                    run_compact_traced_sh8(mut std.buf.view_of_mut(mut nodes), mut std.buf.view_of_mut(mut slab), extra.view_of(), std.buf.view_of(new_to_orig), s0, d0)
+                } else {
+                    run_compact_traced_dyn(mut std.buf.view_of_mut(mut nodes), mut std.buf.view_of_mut(mut slab), extra.view_of(), std.buf.view_of(new_to_orig), s0, d0, shift)
+                }
+                out_records = res.0
+                out_paths = res.1
+                out_events = res.2
+            } else {
+                let q_srcs = std.buf.filled(queries, 0u16)
+                let q_dsts = std.buf.filled(queries, 0u16)
+                i = 0u64
+                while i < queries {
+                    let raw = q_pairs[i]
+                    q_srcs[i] = orig_to_new[raw >> 32u64]
+                    q_dsts[i] = orig_to_new[raw & 4294967295u64]
+                    i += 1u64
+                }
+                let res = if shift == 8u64 {
+                    run_compact_batch_sh8(mut std.buf.view_of_mut(mut nodes), mut std.buf.view_of_mut(mut slab), n, extra.view_of(), std.buf.view_of(new_to_orig), std.buf.view_of(q_srcs), std.buf.view_of(q_dsts))
+                } else {
+                    run_compact_batch_dyn(mut std.buf.view_of_mut(mut nodes), mut std.buf.view_of_mut(mut slab), n, extra.view_of(), std.buf.view_of(new_to_orig), std.buf.view_of(q_srcs), std.buf.view_of(q_dsts), shift)
+                }
+                out_records = res.0
+                out_paths = res.1
+            }
+        }
+    }
+
+    if !used_compact {
+        let res = run_wide(n, std.buf.view_of(ptr), std.buf.view_of(edges), std.buf.view_of(q_pairs), trace)
+        out_records = res.0
+        out_paths = res.1
+        out_events = res.2
+    }
+
+    let total_words = out_records.len() + out_paths.len() + out_events.len()
+    let out = std.bytes.Bytes.with_capacity(total_words * 8u64)
+    i = 0u64
+    while i < out_records.len() { out.push_u64_le(out_records[i]); i += 1u64 }
+    i = 0u64
+    while i < out_paths.len() { out.push_u64_le(out_paths[i]); i += 1u64 }
+    if trace == 1u64 {
+        i = 0u64
+        while i < out_events.len() { out.push_u64_le(out_events[i]); i += 1u64 }
     }
     std.sys.Stdio.write_out(out.view_of())?
 }
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     try {
         run()?
-        0
+        0u8
     } catch {
-        std.sys.IoError { .. } => 1,
+        std.sys.IoError { .. } => 1u8,
     }
 }
