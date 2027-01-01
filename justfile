@@ -15,6 +15,10 @@ bench scene="3" cpu="3" reps="21":
     rustc --edition=2021 --target x86_64-unknown-linux-musl \
       -C linker=x86_64-unknown-linux-musl-cc \
       -C opt-level=3 \
+      -C target-cpu=native \
+      -C codegen-units=1 \
+      -C lto=fat \
+      -C panic=abort \
       london-routing/src/main.rs -o "$tmp/rust"
     (cd "$tmp/project" && blood build --release --opt 3 -o "$tmp/blood")
 
